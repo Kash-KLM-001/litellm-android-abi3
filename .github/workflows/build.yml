@@ -1,0 +1,101 @@
+name: build-litellm-abi3
+
+# Build litellm abi3 wheel for Android arm64-v8a/API 24+.
+#
+# litellm is pure Python, so no NDK or Termux toolchain is needed.
+# We download the PyPI sdist, repack it with abi3 + android platform tags,
+# and publish as a GitHub Release asset.
+#
+# Because uploading 10 MB from a phone on mobile data is unreliable,
+# this workflow runs entirely in GitHub Actions.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "litellm version to package"
+        type: string
+        default: "1.79.3"
+  schedule:
+    # Weekly check for new versions
+    - cron: "0 0 * * 0"
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: litellm-${{ github.event.inputs.version || 'latest' }}
+
+jobs:
+  build:
+    name: Build litellm ${{ github.event.inputs.version || 'latest' }} abi3 wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine litellm version
+        id: version
+        run: |
+          VER="${{ github.event.inputs.version }}"
+          if [ -z "$VER" ]; then
+            VER=$(curl -sL https://pypi.org/pypi/litellm/json | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])")
+          fi
+          echo "version=$VER" >> $GITHUB_OUTPUT
+          echo "tag=litellm-$VER" >> $GITHUB_OUTPUT
+
+      - name: Download litellm sdist
+        run: |
+          VER=${{ steps.version.outputs.version }}
+          curl -fL --retry 3 -o litellm.tar.gz \
+            "https://files.pythonhosted.org/packages/source/l/litellm/litellm-$VER.tar.gz"
+          ls -l litellm.tar.gz
+
+      - name: Repack as abi3 Android wheel
+        run: |
+          VER=${{ steps.version.outputs.version }}
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pip python3-wheel python3-setuptools
+          python3 tools/repack_abi3.py litellm.tar.gz $VER
+
+      - name: Verify wheel
+        run: |
+          python3 -c "
+import zipfile, sys
+z = zipfile.ZipFile('dist/litellm-${{ steps.version.outputs.version }}-cp38-abi3-android_24_arm64_v8a.whl')
+assert z.testzip() is None, 'Bad zip'
+whl = [n for n in z.namelist() if n.endswith('.dist-info/WHEEL')][0]
+print(z.read(whl).decode())
+assert 'abi3' in z.read(whl).decode(), 'Not abi3'
+assert 'android_24_arm64_v8a' in z.read(whl).decode(), 'Not android platform'
+print('Wheel OK')
+"
+
+      - name: Create or update release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=litellm-${{ steps.version.outputs.version }}
+          # Try to create release; if it exists, use it
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --title "litellm ${{ steps.version.outputs.version }} for Android" \
+              --notes "litellm ${{ steps.version.outputs.version }} abi3 wheel for Android arm64-v8a/API 24+"
+          fi
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+      - name: Upload wheel asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=litellm-${{ steps.version.outputs.version }}
+          WHEEL=dist/litellm-${{ steps.version.outputs.version }}-cp38-abi3-android_24_arm64_v8a.whl
+          gh release upload "$TAG" "$WHEEL" --clobber
+          echo "Uploaded $WHEEL to $TAG"
+
+      - name: Show release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=litellm-${{ steps.version.outputs.version }}
+          gh release view "$TAG" --json assets -q '.assets[] | "\(.name) \(.size) bytes"'
